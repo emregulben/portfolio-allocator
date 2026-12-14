@@ -130,6 +130,24 @@ class MLPDenoiser(nn.Module):
         # Pass it through the MLP to predict the noise!
         return self.net(x)
 
+def mean_cov_features(state: torch.Tensor) -> torch.Tensor:
+    """
+    Extracts the rolling mean and covariance of a batch of return windows.
+
+    Args:
+        state (torch.Tensor): Raw market returns of shape (batch_size, window_size, n_assets).
+
+    Returns:
+        torch.Tensor: Flattened concatenated mean and covariance of shape (batch_size, n_assets + n_assets^2).
+    """
+    batch_size, window_size, n_assets = state.shape
+    mu = state.mean(dim=1)
+    state_centered = state - mu.unsqueeze(1)
+    # Unbiased sample covariance: (batch, assets, window) x (batch, window, assets) / (window - 1)
+    cov = torch.bmm(state_centered.transpose(1, 2), state_centered) / (window_size - 1)
+    return torch.cat([mu.view(batch_size, -1), cov.view(batch_size, -1)], dim=-1)
+
+
 class MeanCovMLPDenoiser(nn.Module):
     def __init__(self, n_assets, action_dim, hidden_dim=256, t_dim=16, use_layernorm=False, condition_on_prev_weights=False):
         """
@@ -171,30 +189,8 @@ class MeanCovMLPDenoiser(nn.Module):
         self.net = nn.Sequential(*layers)
 
     def _compute_mean_and_cov(self, state):
-        """
-        Mathematically extracts the rolling mean and covariance from the batch state.
-        
-        Args:
-            state (torch.Tensor): Raw market returns of shape (batch_size, window_size, n_assets).
-            
-        Returns:
-            torch.Tensor: Flattened concatenated Mean and Covariance of shape (batch_size, n_assets + n_assets^2).
-        """
-        batch_size, window_size, n_assets = state.shape
-        
-        # Calculate Mean (shape: batch_size, n_assets)
-        mu = state.mean(dim=1)
-        
-        # Calculate Covariance Matrix (shape: batch_size, n_assets, n_assets)
-        # Center the data by subtracting the mean
-        state_centered = state - mu.unsqueeze(1)
-        
-        # Batch Matrix Multiplication (bmm): (batch, assets, window) x (batch, window, assets)
-        # We divide by (window_size - 1) for standard unbiased sample covariance
-        cov = torch.bmm(state_centered.transpose(1, 2), state_centered) / (window_size - 1)
-        
-        # Flatten both and concatenate (Output shape: batch_size, 110)
-        return torch.cat([mu.view(batch_size, -1), cov.view(batch_size, -1)], dim=-1)
+        """Rolling mean and covariance features of the batch state (see mean_cov_features)."""
+        return mean_cov_features(state)
 
     def time_embedding(self, t):
         half_dim = self.t_dim // 2
