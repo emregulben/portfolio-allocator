@@ -15,6 +15,7 @@ from simulator.loader import MarketDataLoader
 from simulator.hmm import HybridJumpsHMM
 from simulator.single_index import SingleIndexModel
 from experts.markowitz import MarkowitzExpert
+from experts.partial_adjustment import partial_adjustment_weights
 from agents.diffusion import MeanCovMLPDenoiser, PortDiff, map_to_feasible_portfolio, sample_unconditioned_path
 
 
@@ -27,7 +28,21 @@ PAIRED_COMPARISONS = [
     # Contribution 1: effect of the wallet input, same training method, same latents
     ("IL Cond vs IL Uncond", "il_conditioned_det", "il_unconditioned_det"),
     ("RL Cond vs RL Uncond", "rl_conditioned_det", "rl_unconditioned_det"),
+    # Does the learned policy allocate better than plain smoothing at the same turnover?
+    ("IL Cond vs Partial Adj", "il_conditioned_det", "partial_adjustment"),
+    ("Partial Adj vs Markowitz TC", "partial_adjustment", "markowitz_tc"),
 ]
+
+
+def partial_adjustment_key(kappa):
+    """Results key of the partial-adjustment benchmark with speed kappa in the robustness check."""
+    return f"partial_adjustment_k{kappa:g}"
+
+
+def evaluate_partial_adjustment(target_weights, returns, kappa, max_weight, cost_c):
+    """Metrics of the partial-adjustment benchmark that moves towards target_weights at speed kappa."""
+    weights = partial_adjustment_weights(target_weights, returns, kappa=kappa, max_weight=max_weight)
+    return compute_portfolio_metrics(weights, returns, cost_c=cost_c)
 
 
 def setup_logger(name):
@@ -313,6 +328,7 @@ def run_final_evaluation(num_seeds=30, start_seed=9000, device_name: str = "cpu"
     policy_keys = [
         "markowitz",
         "markowitz_tc",
+        "partial_adjustment",
         "il_unconditioned_det",
         "rl_unconditioned_det",
         "il_conditioned_det",
@@ -321,6 +337,7 @@ def run_final_evaluation(num_seeds=30, start_seed=9000, device_name: str = "cpu"
     policy_headers = {
         "markowitz": "Markowitz",
         "markowitz_tc": "Markowitz (TC)",
+        "partial_adjustment": "Partial Adj",
         "il_unconditioned_det": "IL Uncond (Det)",
         "rl_unconditioned_det": "RL Uncond (Det)",
         "il_conditioned_det": "IL Cond (Det)",
@@ -329,6 +346,12 @@ def run_final_evaluation(num_seeds=30, start_seed=9000, device_name: str = "cpu"
 
     results: dict[str, list[dict]] = {k: [] for k in policy_keys}
     results["il_cond_ddpm_det"] = []
+    kappa = config["expert"]["partial_adjustment_kappa"]
+    sensitivity_kappas = config["expert"]["partial_adjustment_sensitivity_kappas"]
+    max_weight = config["expert"]["max_weight"]
+    sensitivity_keys = [partial_adjustment_key(k) for k in sensitivity_kappas]
+    for key in sensitivity_keys:
+        results[key] = []
 
     logger.info(f"Simulating {num_seeds} unseen market paths (seeds {start_seed} to {start_seed + num_seeds - 1})...")
 
@@ -362,7 +385,7 @@ def run_final_evaluation(num_seeds=30, start_seed=9000, device_name: str = "cpu"
     batch_returns = torch.tensor(np.array(all_actual_returns), dtype=torch.float32).to(device)
 
     # 1. Classical Markowitz and Cost-Aware Markowitz Benchmarks
-    logger.info("Evaluating Classical and Cost-Aware Markowitz Experts...")
+    logger.info("Evaluating Classical Markowitz, Cost-Aware Markowitz and Partial-Adjustment Benchmarks...")
     for i in tqdm(range(num_seeds), desc="Markowitz Optimization"):
         markowitz_df = expert.generate_labels(all_sim_stocks[i], cost_aware=False)
         w_markowitz = markowitz_df.to_numpy()
@@ -371,6 +394,12 @@ def run_final_evaluation(num_seeds=30, start_seed=9000, device_name: str = "cpu"
         markowitz_tc_df = expert_tc.generate_labels(all_sim_stocks[i], cost_aware=True)
         w_markowitz_tc = markowitz_tc_df.to_numpy()
         results["markowitz_tc"].append(compute_portfolio_metrics(w_markowitz_tc, all_actual_returns[i], cost_c=cost_c))
+
+        # Partial adjustment towards the classical target, main speed and robustness speeds
+        results["partial_adjustment"].append(
+            evaluate_partial_adjustment(w_markowitz, all_actual_returns[i], kappa, max_weight, cost_c))
+        for k, key in zip(sensitivity_kappas, sensitivity_keys):
+            results[key].append(evaluate_partial_adjustment(w_markowitz, all_actual_returns[i], k, max_weight, cost_c))
 
     # 2. Unconditioned Policies (Deterministic DDIM)
     logger.info("Evaluating Unconditioned IL and RL Policies...")
@@ -410,7 +439,7 @@ def run_final_evaluation(num_seeds=30, start_seed=9000, device_name: str = "cpu"
         "mean_turnover": "Daily Turnover"
     }
 
-    all_keys = policy_keys + ["il_cond_ddpm_det"]
+    all_keys = policy_keys + ["il_cond_ddpm_det"] + sensitivity_keys
     summary: dict[str, dict] = {}
     for model_key in all_keys:
         summary[model_key] = {}
@@ -456,6 +485,16 @@ def run_final_evaluation(num_seeds=30, start_seed=9000, device_name: str = "cpu"
         diff = abs(val_ddim - val_ddpm)
         print(f"{metric_labels[m]:<20} | {val_ddim:<20.4f} | {val_ddpm:<20.4f} | {diff:<20.4f}")
     print(rob_div + "\n")
+
+    # 7b. Partial-Adjustment Robustness Check (other adjustment speeds)
+    pa_header = f"{'kappa':<8} | " + " | ".join(f"{metric_labels[m]:<20}" for m in metrics_list)
+    print("\n" + "-" * len(pa_header))
+    print(f"PARTIAL-ADJUSTMENT ROBUSTNESS CHECK (main kappa = {kappa})")
+    print("-" * len(pa_header))
+    print(pa_header)
+    for k, key in zip(sensitivity_kappas, sensitivity_keys):
+        print(f"{k:<8} | " + " | ".join(f"{summary[key][m]['mean']:<20.4f}" for m in metrics_list))
+    print("-" * len(pa_header) + "\n")
 
     # 8. Paired Differences & 95% Confidence Intervals
     comparisons = PAIRED_COMPARISONS

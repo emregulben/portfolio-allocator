@@ -46,6 +46,12 @@ expert:
   annual_risk_free_rate: 0.0
   # Proportional transaction cost parameter (0.0005 = 5 basis points per unit turnover)
   transaction_cost: 0.0005
+  # Partial-adjustment benchmark: share of the gap to the classical Markowitz target closed per day.
+  # Chosen by scripts/select_partial_adjustment_kappa.py to match the turnover of the conditioned
+  # imitation policy on the Simulator A validation markets (seeds 5 to 9).
+  partial_adjustment_kappa: 0.13
+  # Further speeds reported as a robustness check on the evaluation paths
+  partial_adjustment_sensitivity_kappas: [0.01, 0.05, 0.1, 0.2, 0.5]
 
 # ---------------------------------------------------------
 # 4. Imitation Learning Configuration (PortDiff)

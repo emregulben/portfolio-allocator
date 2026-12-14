@@ -153,3 +153,37 @@ def test_wallet_effect_is_tested_directly():
     pairs = {(a, b) for _, a, b in PAIRED_COMPARISONS}
     assert ("il_conditioned_det", "il_unconditioned_det") in pairs
     assert ("rl_conditioned_det", "rl_unconditioned_det") in pairs
+
+
+def test_partial_adjustment_is_compared_with_conditioned_il_and_cost_aware_markowitz():
+    """The learned policy must beat plain smoothing at the same turnover to show a benefit."""
+    pairs = {(a, b) for _, a, b in PAIRED_COMPARISONS}
+    assert ("il_conditioned_det", "partial_adjustment") in pairs
+    assert ("partial_adjustment", "markowitz_tc") in pairs
+
+
+def test_config_partial_adjustment_kappas_are_valid():
+    import yaml
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "config.yaml")) as f:
+        expert_cfg = yaml.safe_load(f)["expert"]
+    assert 0.0 < expert_cfg["partial_adjustment_kappa"] <= 1.0
+    assert all(0.0 < k <= 1.0 for k in expert_cfg["partial_adjustment_sensitivity_kappas"])
+
+
+def test_sensitivity_keys_name_the_kappa():
+    from scripts.final_evaluation import partial_adjustment_key
+    assert partial_adjustment_key(0.05) == "partial_adjustment_k0.05"
+    assert partial_adjustment_key(0.5) == "partial_adjustment_k0.5"
+
+
+def test_evaluate_partial_adjustment_matches_the_rule():
+    from experts.partial_adjustment import partial_adjustment_weights
+    from scripts.final_evaluation import evaluate_partial_adjustment
+    rng = np.random.default_rng(1)
+    raw = rng.uniform(size=(50, 3))
+    stocks = 0.2 * raw / raw.sum(axis=1, keepdims=True)
+    targets = np.column_stack([stocks, 1.0 - stocks.sum(axis=1)])
+    returns = np.column_stack([rng.normal(0.0, 0.01, size=(50, 3)), np.zeros(50)])
+    expected = compute_portfolio_metrics(partial_adjustment_weights(targets, returns, kappa=0.2), returns, cost_c=0.0005)
+    assert evaluate_partial_adjustment(targets, returns, kappa=0.2, max_weight=0.20, cost_c=0.0005) == expected
