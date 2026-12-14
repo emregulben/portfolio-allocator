@@ -187,3 +187,29 @@ def test_evaluate_partial_adjustment_matches_the_rule():
     returns = np.column_stack([rng.normal(0.0, 0.01, size=(50, 3)), np.zeros(50)])
     expected = compute_portfolio_metrics(partial_adjustment_weights(targets, returns, kappa=0.2), returns, cost_c=0.0005)
     assert evaluate_partial_adjustment(targets, returns, kappa=0.2, max_weight=0.20, cost_c=0.0005) == expected
+
+
+def test_mlp_baselines_are_compared_with_diffusion_and_with_each_other():
+    """Is diffusion needed (same inputs, same data), and does the holdings effect hold for an MLP?"""
+    pairs = {(a, b) for _, a, b in PAIRED_COMPARISONS}
+    assert ("il_conditioned_det", "mlp_conditioned") in pairs
+    assert ("il_unconditioned_det", "mlp_unconditioned") in pairs
+    assert ("mlp_conditioned", "mlp_unconditioned") in pairs
+
+
+def test_load_mlp_baselines_restores_saved_weights(tmp_path):
+    from agents.mlp_policy import build_mlp_policy
+    from scripts.final_evaluation import load_mlp_baselines
+    il_cfg = {"hidden_dim": 16}
+    torch.manual_seed(0)
+    saved = {}
+    for conditioned, name in [(False, "mlp_unconditioned.pth"), (True, "mlp_conditioned.pth")]:
+        model = build_mlp_policy(il_cfg, n_assets=3, conditioned=conditioned)
+        torch.save(model.state_dict(), tmp_path / name)
+        saved[conditioned] = model.state_dict()
+    uncond, cond = load_mlp_baselines(il_cfg, n_assets=3, device=torch.device("cpu"), root_dir=str(tmp_path))
+    assert not uncond.condition_on_prev_weights and cond.condition_on_prev_weights
+    assert not uncond.training and not cond.training
+    for model, conditioned in [(uncond, False), (cond, True)]:
+        for key, value in saved[conditioned].items():
+            torch.testing.assert_close(model.state_dict()[key], value)

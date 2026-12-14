@@ -16,6 +16,7 @@ from simulator.hmm import HybridJumpsHMM
 from simulator.single_index import SingleIndexModel
 from experts.markowitz import MarkowitzExpert
 from experts.partial_adjustment import partial_adjustment_weights
+from agents.mlp_policy import build_mlp_policy
 from agents.diffusion import MeanCovMLPDenoiser, PortDiff, map_to_feasible_portfolio, sample_unconditioned_path
 
 
@@ -31,6 +32,10 @@ PAIRED_COMPARISONS = [
     # Does the learned policy allocate better than plain smoothing at the same turnover?
     ("IL Cond vs Partial Adj", "il_conditioned_det", "partial_adjustment"),
     ("Partial Adj vs Markowitz TC", "partial_adjustment", "markowitz_tc"),
+    # Is diffusion needed? Same inputs, data and training settings, one-step MLP instead.
+    ("IL Cond vs MLP Cond", "il_conditioned_det", "mlp_conditioned"),
+    ("IL Uncond vs MLP Uncond", "il_unconditioned_det", "mlp_unconditioned"),
+    ("MLP Cond vs MLP Uncond", "mlp_conditioned", "mlp_unconditioned"),
 ]
 
 
@@ -43,6 +48,22 @@ def evaluate_partial_adjustment(target_weights, returns, kappa, max_weight, cost
     """Metrics of the partial-adjustment benchmark that moves towards target_weights at speed kappa."""
     weights = partial_adjustment_weights(target_weights, returns, kappa=kappa, max_weight=max_weight)
     return compute_portfolio_metrics(weights, returns, cost_c=cost_c)
+
+
+def load_mlp_baselines(il_cfg, n_assets, device, root_dir):
+    """
+    Loads the trained MLP baselines (scripts/run_mlp_baseline_training.py).
+
+    Returns:
+        tuple: (unconditioned MLP, conditioned MLP), both in eval mode on device.
+    """
+    models = []
+    for conditioned, name in ((False, "mlp_unconditioned.pth"), (True, "mlp_conditioned.pth")):
+        model = build_mlp_policy(il_cfg, n_assets, conditioned=conditioned)
+        state = torch.load(os.path.join(root_dir, name), map_location=device, weights_only=True)
+        model.load_state_dict(state)
+        models.append(model.to(device).eval())
+    return models[0], models[1]
 
 
 def setup_logger(name):
@@ -333,6 +354,8 @@ def run_final_evaluation(num_seeds=30, start_seed=9000, device_name: str = "cpu"
         "rl_unconditioned_det",
         "il_conditioned_det",
         "rl_conditioned_det",
+        "mlp_unconditioned",
+        "mlp_conditioned",
     ]
     policy_headers = {
         "markowitz": "Markowitz",
@@ -342,6 +365,8 @@ def run_final_evaluation(num_seeds=30, start_seed=9000, device_name: str = "cpu"
         "rl_unconditioned_det": "RL Uncond (Det)",
         "il_conditioned_det": "IL Cond (Det)",
         "rl_conditioned_det": "RL Cond (Det)",
+        "mlp_unconditioned": "MLP Uncond",
+        "mlp_conditioned": "MLP Cond",
     }
 
     results: dict[str, list[dict]] = {k: [] for k in policy_keys}
@@ -421,6 +446,19 @@ def run_final_evaluation(num_seeds=30, start_seed=9000, device_name: str = "cpu"
     rl_cond_weights = rollout_conditioned_batch(rl_cond, batch_states, batch_returns, device, sampler="ddim")
     for i in range(num_seeds):
         results["rl_conditioned_det"].append(compute_portfolio_metrics(rl_cond_weights[i], all_actual_returns[i], cost_c=cost_c))
+
+    # 3b. Conventional MLP baselines (one forward pass, same inputs and feasibility rule)
+    logger.info("Evaluating MLP Baselines (Unconditioned, and Conditioned Closed-Loop)...")
+    root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    mlp_uncond, mlp_cond = load_mlp_baselines(
+        config["il"], len(config["data"]["stock_tickers"]), device, root_dir)
+    for i in range(num_seeds):
+        with torch.no_grad():
+            w_mlp = mlp_uncond.sample(batch_states[i]).cpu().numpy()
+        results["mlp_unconditioned"].append(compute_portfolio_metrics(w_mlp, all_actual_returns[i], cost_c=cost_c))
+    mlp_cond_weights = rollout_conditioned_batch(mlp_cond, batch_states, batch_returns, device)
+    for i in range(num_seeds):
+        results["mlp_conditioned"].append(compute_portfolio_metrics(mlp_cond_weights[i], all_actual_returns[i], cost_c=cost_c))
 
     # 4. Sampler Robustness Check (Conditioned IL under zero-noise DDPM-Det)
     logger.info("Evaluating Conditioned IL Policy under DDPM-Det Sampler (Robustness Check)...")
